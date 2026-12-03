@@ -13,8 +13,12 @@
 //   - The body is JSON text parsed by the Apps Script with JSON.parse.
 //   - Nothing here changes the measurement or the on-device record; it only
 //     transmits the finished session when the operator taps the button.
+//
+// SMILE-CombinedReport addition (PLR-1): kept identical in behaviour to
+// app/sheets.js — the payload also carries `trace` (20 Hz per-eye diameter +
+// protocol timing) for the separate "Traces" tab.
 
-import type { SessionResult } from "./types";
+import type { SessionResult, EyeSide } from "./types";
 
 export type SheetRow = Record<string, string | number | boolean>;
 
@@ -67,6 +71,53 @@ export function buildSheetRow(result: SessionResult): SheetRow {
   };
 }
 
+export interface TraceRow { eye: EyeSide; t_ms: number; diameter_mm: number | ""; }
+export interface TracePayload {
+  baselineMs: number | "";
+  stimulusMs: number | "";
+  redilationMs: number | "";
+  eyeOrder: string;
+  rows: TraceRow[];
+}
+
+const TRACE_BIN_MS = 50; // 20 Hz
+
+/** Per-eye diameter trace for the "Traces" tab (PLR-1). */
+export function buildTrace(result: SessionResult): TracePayload {
+  const cfg = result.config;
+  const rows: TraceRow[] = [];
+  const sides: EyeSide[] = ["right", "left"];
+  for (const side of sides) {
+    const eye = result.eyes[side];
+    if (!eye || !Array.isArray(eye.samples)) continue;
+    const bins = new Map<number, number[]>();
+    for (const s of eye.samples) {
+      if (!s || !isFinite(s.tMs)) continue;
+      const b = Math.floor(s.tMs / TRACE_BIN_MS) * TRACE_BIN_MS;
+      if (!bins.has(b)) bins.set(b, []);
+      if (!s.dropped && isFinite(s.diameterMm)) bins.get(b)!.push(s.diameterMm);
+    }
+    const keys = Array.from(bins.keys()).sort((x, y) => x - y);
+    for (const b of keys) {
+      const v = bins.get(b)!.sort((x, y) => x - y);
+      let med: number | "" = "";
+      if (v.length) {
+        const m = v.length >> 1;
+        const val = v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+        med = Math.round(val * 10) / 10;
+      }
+      rows.push({ eye: side, t_ms: b, diameter_mm: med });
+    }
+  }
+  return {
+    baselineMs: cfg?.baselineMs ?? "",
+    stimulusMs: cfg?.stimulusMs ?? "",
+    redilationMs: cfg?.redilationMs ?? "",
+    eyeOrder: Array.isArray(cfg?.order) ? cfg.order.join(",") : "",
+    rows,
+  };
+}
+
 /**
  * POST one completed session to the configured Apps Script Web App.
  *
@@ -79,12 +130,17 @@ export async function sendToSheets(
   result: SessionResult
 ): Promise<boolean> {
   if (!url) throw new Error("No Google Sheets Web App URL configured.");
-  const row = buildSheetRow(result);
+  const payload: Record<string, unknown> = { ...buildSheetRow(result) };
+  try {
+    payload.trace = buildTrace(result);
+  } catch {
+    payload.trace = null;
+  }
   await fetch(url, {
     method: "POST",
     mode: "no-cors",
     headers: { "Content-Type": "text/plain;charset=utf-8" },
-    body: JSON.stringify(row),
+    body: JSON.stringify(payload),
   });
   return true;
 }

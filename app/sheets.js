@@ -13,6 +13,12 @@
 //   - The body is JSON text; the Apps Script parses it with JSON.parse.
 //   - Nothing here changes the measurement or the on-device record; it only
 //     transmits the finished session when the operator taps the button.
+//
+// SMILE-CombinedReport addition (PLR-1): the payload also carries `trace`, the
+// per-eye pupil diameter samples resampled to 20 Hz (50 ms bins, median of the
+// non-dropped frames, blank when a bin had only dropped frames) plus the
+// protocol timing. The Apps Script writes it to a SEPARATE "Traces" tab. The
+// main row (buildSheetRow) and all metrics are unchanged.
 
 /**
  * Flatten a SessionResult into a single flat object — one key per column. This
@@ -63,6 +69,46 @@ export function buildSheetRow(result) {
   };
 }
 
+const TRACE_BIN_MS = 50; // 20 Hz
+
+/**
+ * Per-eye diameter trace for the "Traces" tab (PLR-1). Pure; uses the samples
+ * the results screen already plots. tMs is relative to each eye's LED onset.
+ */
+export function buildTrace(result) {
+  const cfg = result.config ?? {};
+  const rows = [];
+  for (const side of ["right", "left"]) {
+    const eye = result.eyes?.[side];
+    if (!eye || !Array.isArray(eye.samples)) continue;
+    const bins = new Map();
+    for (const s of eye.samples) {
+      if (!s || !isFinite(s.tMs)) continue;
+      const b = Math.floor(s.tMs / TRACE_BIN_MS) * TRACE_BIN_MS;
+      if (!bins.has(b)) bins.set(b, []);
+      if (!s.dropped && isFinite(s.diameterMm)) bins.get(b).push(s.diameterMm);
+    }
+    const keys = Array.from(bins.keys()).sort((x, y) => x - y);
+    for (const b of keys) {
+      const v = bins.get(b).sort((x, y) => x - y);
+      let med = "";
+      if (v.length) {
+        const m = v.length >> 1;
+        const val = v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+        med = Math.round(val * 10) / 10;
+      }
+      rows.push({ eye: side, t_ms: b, diameter_mm: med });
+    }
+  }
+  return {
+    baselineMs: cfg.baselineMs ?? "",
+    stimulusMs: cfg.stimulusMs ?? "",
+    redilationMs: cfg.redilationMs ?? "",
+    eyeOrder: Array.isArray(cfg.order) ? cfg.order.join(",") : "",
+    rows,
+  };
+}
+
 /**
  * POST one completed session to the configured Apps Script Web App.
  *
@@ -74,6 +120,12 @@ export function buildSheetRow(result) {
 export async function sendToSheets(url, result) {
   if (!url) throw new Error("No Google Sheets Web App URL configured.");
   const row = buildSheetRow(result);
+  // PLR-1: detail for the separate "Traces" tab (ignored by the main tab).
+  try {
+    row.trace = buildTrace(result);
+  } catch {
+    row.trace = null;
+  }
   await fetch(url, {
     method: "POST",
     mode: "no-cors",
